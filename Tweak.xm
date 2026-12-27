@@ -6,7 +6,7 @@
 #import "TSDemux.h"
 
 static NSString *const kXTSHandler = @"xtsafari";
-static NSString *const kXTSCacheVersion = @"v1";
+static NSString *const kXTSCacheVersion = @"v2";
 static char kXTSInstalledKey;
 static __weak WKWebView *gWebView;
 static WKFrameInfo *gFrame;
@@ -497,6 +497,7 @@ static NSDictionary *XTSTranscribe(NSString *path, NSString **errOut) {
     field(@"model", @"whisper-large-v3");
     field(@"response_format", @"verbose_json");
     field(@"temperature", @"0");
+    field(@"timestamp_granularities[]", @"word");
     field(@"timestamp_granularities[]", @"segment");
     NSString *head = [NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%@\"\r\nContent-Type: %@\r\n\r\n", b, filename, ctype];
     [body appendData:[head dataUsingEncoding:NSUTF8StringEncoding]];
@@ -514,13 +515,17 @@ static NSDictionary *XTSTranscribe(NSString *path, NSString **errOut) {
     return json;
 }
 
-static NSArray<NSMutableDictionary *> *XTSCleanSegments(NSArray *segments, double offset, double nomFrom, double nomTo) {
+static NSArray<NSMutableDictionary *> *XTSCleanSegments(NSDictionary *json, double offset, double nomFrom, double nomTo) {
+    NSArray *segments = json[@"segments"];
+    NSArray *allWords = [json[@"words"] isKindOfClass:NSArray.class] ? json[@"words"] : @[];
     NSMutableArray *out = [NSMutableArray array];
     NSCharacterSet *junk = [NSCharacterSet characterSetWithCharactersInString:@" .,!?؟،-–—…\"'"];
     for (NSDictionary *seg in segments) {
         if (![seg isKindOfClass:NSDictionary.class]) continue;
-        double s = [seg[@"start"] doubleValue] + offset;
-        double e = [seg[@"end"] doubleValue] + offset;
+        double rawS = [seg[@"start"] doubleValue];
+        double rawE = [seg[@"end"] doubleValue];
+        double s = rawS + offset;
+        double e = rawE + offset;
         NSString *text = XTSTrim(seg[@"text"]);
         if (!text.length || e <= s) continue;
         if ([[text stringByTrimmingCharactersInSet:junk] length] == 0) continue;
@@ -531,9 +536,81 @@ static NSArray<NSMutableDictionary *> *XTSCleanSegments(NSArray *segments, doubl
         double cr = [seg[@"compression_ratio"] doubleValue];
         if (nsp > 0.6 && lp < -0.7) continue;
         if (cr > 2.4) continue;
-        [out addObject:[@{@"s": @(s), @"e": @(e), @"src": text} mutableCopy]];
+
+        NSMutableArray *words = [NSMutableArray array];
+        for (NSDictionary *w in allWords) {
+            if (![w isKindOfClass:NSDictionary.class]) continue;
+            double ws = [w[@"start"] doubleValue], we = [w[@"end"] doubleValue];
+            double wm = (ws + we) / 2.0;
+            if (wm < rawS - 0.05 || wm > rawE + 0.05) continue;
+            NSString *wt = XTSTrim(w[@"word"]);
+            if (!wt.length) continue;
+            double maxDur = 1.2 + 0.08 * (double)wt.length;
+            if (we - ws > maxDur) we = ws + maxDur;
+            [words addObject:@{@"w": wt, @"s": @(ws + offset), @"e": @(we + offset)}];
+        }
+        if (words.count) {
+            s = [words.firstObject[@"s"] doubleValue];
+            e = [words.lastObject[@"e"] doubleValue];
+        }
+        [out addObject:[@{@"s": @(s), @"e": @(e), @"src": text, @"words": words} mutableCopy]];
     }
     return out;
+}
+
+// Splits one Whisper segment into subtitle-sized cues using word timestamps:
+// a cue starts with its first spoken word and ends with its last one, so it
+// disappears during silence. Falls back to the whole segment if alignment fails.
+static NSArray<NSMutableDictionary *> *XTSSplitSegment(NSDictionary *seg) {
+    NSString *text = seg[@"src"];
+    NSArray *words = seg[@"words"];
+    NSMutableDictionary *whole = [@{@"s": seg[@"s"], @"e": seg[@"e"], @"src": text} mutableCopy];
+    NSUInteger n = words.count;
+    if (n < 2) return @[whole];
+
+    NSUInteger *off0 = (NSUInteger *)calloc(n, sizeof(NSUInteger));
+    NSUInteger *off1 = (NSUInteger *)calloc(n, sizeof(NSUInteger));
+    NSUInteger pos = 0;
+    BOOL aligned = YES;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSString *w = words[i][@"w"];
+        NSRange r = [text rangeOfString:w options:NSCaseInsensitiveSearch range:NSMakeRange(pos, text.length - pos)];
+        if (r.location == NSNotFound) { aligned = NO; break; }
+        off0[i] = r.location;
+        off1[i] = NSMaxRange(r);
+        pos = NSMaxRange(r);
+    }
+    if (!aligned) { free(off0); free(off1); return @[whole]; }
+
+    NSMutableArray *cues = [NSMutableArray array];
+    NSCharacterSet *soft = [NSCharacterSet characterSetWithCharactersInString:@",;:.!?؟،"];
+    NSUInteger startIdx = 0;
+    for (NSUInteger i = 0; i < n; i++) {
+        double ws = [words[startIdx][@"s"] doubleValue];
+        double we = [words[i][@"e"] doubleValue];
+        double dur = we - ws;
+        NSUInteger chars = off1[i] - off0[startIdx];
+        NSUInteger remaining = n - 1 - i;
+        BOOL close = NO;
+        if (i == n - 1) {
+            close = YES;
+        } else {
+            double gap = [words[i + 1][@"s"] doubleValue] - [words[i][@"e"] doubleValue];
+            BOOL punct = [soft characterIsMember:[text characterAtIndex:off1[i] - 1]];
+            if (!punct && off1[i] < text.length) punct = [soft characterIsMember:[text characterAtIndex:off1[i]]];
+            if (gap >= 0.7) close = YES;
+            else if ((chars >= 80 || dur >= 6.0) && remaining > 2) close = YES;
+            else if ((dur >= 3.5 || chars >= 50) && punct && remaining > 1) close = YES;
+        }
+        if (!close) continue;
+        NSUInteger endOff = (i + 1 < n) ? off0[i + 1] : text.length;
+        NSString *piece = XTSTrim([text substringWithRange:NSMakeRange(off0[startIdx], endOff - off0[startIdx])]);
+        if (piece.length) [cues addObject:[@{@"s": @(ws), @"e": @(we), @"src": piece} mutableCopy]];
+        startIdx = i + 1;
+    }
+    free(off0);
+    free(off1);
+    return cues.count ? cues : @[whole];
 }
 
 static NSArray *XTSTranslateBatch(NSArray *items, NSArray *context, NSString *model) {
@@ -541,14 +618,17 @@ static NSArray *XTSTranslateBatch(NSArray *items, NSArray *context, NSString *mo
     NSData *inputData = [NSJSONSerialization dataWithJSONObject:input options:0 error:nil];
     NSString *inputText = [[NSString alloc] initWithData:inputData encoding:NSUTF8StringEncoding];
     NSString *system =
-        @"You are a professional subtitle translator. Translate the dialogue lines into natural, fluent Modern Standard Arabic suitable for on-screen subtitles. "
-        @"The source language may be any language. Translate faithfully and completely, keeping the speaker's tone, register and the meaning of slang. "
-        @"Keep names as names (transliterate them). Keep each line concise. Never merge, drop, reorder or add lines and never add notes. "
-        @"The 'context' array holds the previous lines with their Arabic translations: use it only for consistency of terms and names, do not translate it again. "
+        @"You are a professional subtitle translator working for a TV network. Translate the dialogue lines into natural, fluent Modern Standard Arabic. "
+        @"The source language may be any language. Translate every word and every idea that is spoken: do not omit, summarize, soften or add anything, "
+        @"and keep the speaker's tone, register, emotion and the real meaning of slang and idioms. "
+        @"Keep names as names (transliterate them). Do not add notes or explanations. "
+        @"Consecutive lines may be parts of one sentence: translate each line so that, read one after another, they form a natural Arabic sentence, "
+        @"but always return exactly one output line for each input line, in the same order, never merging, dropping or splitting lines. "
+        @"The 'context' array holds previous lines with their Arabic translations: use it only to keep terms and names consistent, and do not translate it again. "
         @"Reply with JSON only, in this exact shape: {\"lines\":[{\"i\":0,\"t\":\"...\"}]} with one entry for every input line, using the same i values.";
     NSDictionary *payload = @{
         @"model": model,
-        @"temperature": @0.2,
+        @"temperature": @0.1,
         @"response_format": @{@"type": @"json_object"},
         @"messages": @[
             @{@"role": @"system", @"content": system},
@@ -620,7 +700,7 @@ static NSString *XTSWrap(NSString *t) {
 static void XTSSplitAppend(NSMutableArray *out, double s, double e, NSString *text) {
     NSString *t = XTSTrim([[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "]);
     if (t.length <= 84 || (e - s) < 2.0) {
-        [out addObject:[@{@"s": @(s), @"e": @(e), @"t": t} mutableCopy]];
+        [out addObject:[@{@"s": @(s), @"e": @(e), @"se": @(e), @"t": t} mutableCopy]];
         return;
     }
     NSInteger mid = (NSInteger)t.length / 2, best = -1;
@@ -642,7 +722,7 @@ static void XTSSplitAppend(NSMutableArray *out, double s, double e, NSString *te
         }
     }
     if (best < 0) {
-        [out addObject:[@{@"s": @(s), @"e": @(e), @"t": t} mutableCopy]];
+        [out addObject:[@{@"s": @(s), @"e": @(e), @"se": @(e), @"t": t} mutableCopy]];
         return;
     }
     NSString *left = [t substringToIndex:(NSUInteger)best];
@@ -662,17 +742,17 @@ static NSArray *XTSBuildCues(NSArray<NSMutableDictionary *> *segments) {
     }];
     for (NSUInteger i = 0; i < cues.count; i++) {
         NSMutableDictionary *c = cues[i];
-        double s = [c[@"s"] doubleValue], e = [c[@"e"] doubleValue];
+        double st = [c[@"s"] doubleValue];
+        double speechEnd = [c[@"se"] doubleValue];
         NSString *t = c[@"t"];
-        double need = MAX(1.0, (double)t.length / 17.0);
-        double ne = MAX(e, s + need);
-        ne = MIN(ne, s + 7.0);
-        if (i + 1 < cues.count) {
-            double nextStart = [cues[i + 1][@"s"] doubleValue];
-            ne = MIN(ne, nextStart - 0.04);
-        }
-        if (ne < s + 0.3) ne = s + 0.3;
-        c[@"e"] = @(ne);
+        double e = speechEnd + 0.15;
+        e = MAX(e, st + 0.83);
+        double need = (double)t.length / 17.0;
+        e = MAX(e, MIN(st + need, speechEnd + 1.0));
+        e = MIN(e, st + 7.0);
+        if (i + 1 < cues.count) e = MIN(e, [cues[i + 1][@"s"] doubleValue] - 0.08);
+        if (e < st + 0.3) e = st + 0.3;
+        c[@"e"] = @(e);
         c[@"t"] = XTSWrap(t);
     }
     return cues;
@@ -729,7 +809,7 @@ static NSArray *XTSPipeline(NSDictionary *info, NSString **errOut, BOOL *partial
             NSDictionary *json = XTSTranscribe(c[@"path"], &e);
             if (!json) { msg = [@"التفريغ الصوتي: " stringByAppendingString:e ?: @"فشل"]; failed = YES; break; }
             if (!language && [json[@"language"] isKindOfClass:NSString.class]) language = json[@"language"];
-            [segments addObjectsFromArray:XTSCleanSegments(json[@"segments"], [c[@"offset"] doubleValue], [c[@"from"] doubleValue], [c[@"to"] doubleValue])];
+            [segments addObjectsFromArray:XTSCleanSegments(json, [c[@"offset"] doubleValue], [c[@"from"] doubleValue], [c[@"to"] doubleValue])];
         }
         if (failed || gCancel) break;
 
@@ -742,7 +822,9 @@ static NSArray *XTSPipeline(NSDictionary *info, NSString **errOut, BOOL *partial
             prev = t;
             [deduped addObject:s];
         }
-        segments = deduped;
+        NSMutableArray<NSMutableDictionary *> *pieces = [NSMutableArray array];
+        for (NSDictionary *seg in deduped) [pieces addObjectsFromArray:XTSSplitSegment(seg)];
+        segments = pieces;
         if (!segments.count) { msg = @"لم أسمع كلاماً واضحاً في هذا الفيديو"; break; }
 
         BOOL alreadyArabic = [language.lowercaseString isEqualToString:@"arabic"] || [language.lowercaseString isEqualToString:@"ar"];
