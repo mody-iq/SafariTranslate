@@ -2,12 +2,17 @@ name: Build
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          brew install ldid make || true
+          brew link --overwrite --force ldid make 2>&1 || true
+          command -v ldid
+          test -x "$(brew --prefix make)/libexec/gnubin/make"
       - name: Install Theos
         run: |
-          brew install ldid make
           git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
           git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
           mkdir -p "$HOME/theos/sdks"
